@@ -436,6 +436,10 @@ def key_dates(b: BirthData, start_utc: datetime, days: int = 90) -> dict[str, An
     return {"start": start.strftime("%Y-%m-%d"), "days": days, "events": events}
 
 
+def _is_angle_or_cusp(name: str) -> bool:
+    return name in TIME_DEPENDENT_POINTS or name.endswith("_House")
+
+
 def transits(b: BirthData, at_utc: datetime) -> dict[str, Any]:
     natal_subject = build_subject(b)
     at = at_utc.astimezone(timezone.utc) if at_utc.tzinfo else at_utc.replace(tzinfo=timezone.utc)
@@ -449,10 +453,15 @@ def transits(b: BirthData, at_utc: datetime) -> dict[str, Any]:
     _fix_nation(transit_subject, b.nation)
     chart_data = ChartDataFactory.create_transit_chart_data(natal_subject, transit_subject)
     drop = TIME_DEPENDENT_POINTS if b.time_unknown else None
+    # В аспекте p1 — натальная точка, p2 — транзитная (порядок аргументов
+    # create_transit_chart_data). Транзитные Asc/MC/Dsc/IC — углы карты момента:
+    # они обходят круг за сутки и транзитами не считаются, так что аспекты от
+    # них убираем. Натальные углы как цель аспекта остаются.
+    aspects = [a for a in _aspects(chart_data, drop) if not _is_angle_or_cusp(a["p2_name"])]
     return {
         "at_utc": at.isoformat(),
         "transit_positions": _chart_dict(transit_subject, time_unknown=False),
-        "aspects": _aspects(chart_data, drop),
+        "aspects": aspects,
     }
 
 

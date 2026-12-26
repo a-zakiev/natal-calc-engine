@@ -19,6 +19,7 @@ KAZAN_1974 = BirthData(
     lat=55.79, lon=49.12, tz="Europe/Moscow", place_label="Казань",
 )
 KAZAN_1974_JD = swe.julday(1974, 6, 15, 7.5)
+ANGLES = {"Ascendant", "Descendant", "Medium_Coeli", "Imum_Coeli"}
 
 
 def test_natal_known_chart():
@@ -266,6 +267,25 @@ def test_transits():
     assert len(res["aspects"]) > 0
     # Транзитные позиции считаются на запрошенный момент
     assert res["transit_positions"]["iso_formatted_utc_datetime"].startswith("2026-07-11T12:00")
+
+
+def test_transits_have_no_transiting_angles():
+    """Регрессия: в транзитах дня были «транзитный MC секстиль Луне» и подобные.
+    Углы карты момента обходят круг за сутки — транзитами их не считают.
+    В аспекте p1 — натальная точка, p2 — транзитная."""
+    res = transits(KAZAN_1974, datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc))
+    assert len(res["aspects"]) > 0
+    for a in res["aspects"]:
+        assert a["p1_owner"] == "Пример" and a["p2_owner"] == "Transit"
+        assert a["p2_name"] not in ANGLES
+    # Натальные углы как цель аспекта остаются: время рождения известно.
+    assert {a["p1_name"] for a in res["aspects"]} & ANGLES
+    # Положение углов на момент транзита из ответа не пропало.
+    assert "ascendant" in res["transit_positions"]
+
+    unknown = KAZAN_1974.model_copy(update={"time_unknown": True})
+    for a in transits(unknown, datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc))["aspects"]:
+        assert a["p1_name"] not in ANGLES and a["p2_name"] not in ANGLES
 
 
 def test_determinism():
