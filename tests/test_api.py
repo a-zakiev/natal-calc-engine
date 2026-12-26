@@ -36,6 +36,16 @@ def test_transits_endpoint():
     assert len(r.json()["aspects"]) > 0
 
 
+def test_key_dates_endpoint():
+    r = client.post("/key-dates", json={"subject": SUBJECT, "start_utc": "2027-01-01T00:00:00Z", "days": 365})
+    assert r.status_code == 200
+    events = r.json()["events"]
+    assert len(events) > 0
+    assert set(events[0]) == {"date", "transit", "aspect", "natal", "orb", "exact", "pass"}
+    # За год у какой-нибудь тройки набирается больше одного прохода.
+    assert max(e["pass"] for e in events) > 1
+
+
 def test_places_without_db():
     import app.geocoding as geocoding
     import os

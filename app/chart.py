@@ -325,15 +325,80 @@ _KEY_NATAL_POINTS = (
 )
 
 
-def _ang_sep(a: float, b: float) -> float:
-    d = abs(a - b) % 360.0
-    return min(d, 360.0 - d)
+# Орбис, в пределах которого сближение считается «ключевой датой».
+_KEY_ORB = 1.5
+
+
+def _signed_dev(lon: float, target: float) -> float:
+    """Знаковое отклонение долготы от точки точного аспекта, [-180; 180).
+    Минус — планета до точки не дошла (по ходу знаков), плюс — уже прошла.
+    Через 0°/360° переходит без скачка: скачок знака остаётся только напротив
+    точки, на ±180°, далеко за орбисом."""
+    return (lon - target + 180.0) % 360.0 - 180.0
+
+
+def _aspect_targets(natal_lon: float, angle: float) -> tuple[float, ...]:
+    """Долготы, в которых транзитная планета делает точный аспект к натальной
+    точке. У соединения и оппозиции такая долгота одна, у остальных две ветви:
+    натал + угол и натал − угол."""
+    if angle in (0.0, 180.0):
+        return ((natal_lon + angle) % 360.0,)
+    return ((natal_lon + angle) % 360.0, (natal_lon - angle) % 360.0)
+
+
+def _scan_passes(devs: list[float], planet: int, jd_first: float, target: float) -> list[tuple[int, bool]]:
+    """Проходы планеты через точку аспекта в дневном ряду знаковых отклонений:
+    (индекс дня, exact).
+
+    Точный проход — смена знака между соседними днями; день берём тот из двух,
+    где орбис меньше. Стоянка — внутренний минимум орбиса без смены знака:
+    планета подошла, развернулась и ушла. Ряд, который у края только сходится
+    или только расходится, не даёт ни того, ни другого: точный момент лежит за
+    краем, и выдавать край за дату нельзя."""
+    found: list[tuple[int, bool]] = []
+    for i in range(len(devs) - 1):
+        a, c = devs[i], devs[i + 1]
+        if (a < 0.0 <= c or a > 0.0 >= c) and min(abs(a), abs(c)) <= _KEY_ORB:
+            j = i if abs(a) <= abs(c) else i + 1
+            # Два пересечения вокруг одного дня (разворот прямо на аспекте) — одно событие.
+            if not found or found[-1] != (j, True):
+                found.append((j, True))
+        elif i > 0 and abs(a) <= _KEY_ORB:
+            p = devs[i - 1]
+            if p * a > 0.0 and a * c > 0.0 and abs(a) < abs(p) and abs(a) <= abs(c):
+                # Разворот мог случиться между двумя полуднями и всё-таки
+                # задеть точный аспект: проверяем отклонение в момент станции.
+                jd = jd_first + i
+                station = _refine_station(planet, jd - 1.0, jd + 1.0)
+                at_station = _signed_dev(swe.calc_ut(station, planet)[0][0] % 360.0, target)
+                found.append((i, at_station * a <= 0.0))
+    return found
 
 
 def key_dates(b: BirthData, start_utc: datetime, days: int = 90) -> dict[str, Any]:
-    """Точные мажорные транзиты к натальной карте в окне [start; start+days].
-    Дневная выборка, на каждое событие (транзит-аспект-натал) — день наибольшей
-    точности (мин. орбис ≤ 1.5°). Локация не важна для аспектов планета-планета."""
+    """Проходы транзитных планет через мажорные аспекты к натальной карте в окне
+    из `days` суток, начиная с даты `start_utc`.
+
+    Событие — один проход, а не одна дата на тройку (транзит, аспект, натал).
+    Проходов у тройки бывает несколько: ретроградная петля проводит планету
+    через одну точку до трёх раз, а у секстиля, квадрата, трина и квинконса
+    точек две, по обе стороны от натальной. Каждый проход отдаётся отдельно.
+    Поля события:
+      date    — день (UTC), ближайший к точному аспекту, а у стоянки — день
+                наименьшего орбиса;
+      transit, aspect, natal — тройка;
+      orb     — орбис в полдень UTC этого дня, градусы;
+      exact   — True: аспект в этом проходе становится точным; False — стоянка:
+                планета подошла ближе 1.5°, развернулась и ушла, точного
+                аспекта не было;
+      pass    — номер прохода этой тройки в окне, с 1.
+    Аспект, который был точным до окна и в окне только расходится (или станет
+    точным уже после него), не отдаётся: его дата лежит вне окна. События
+    отсортированы по дате.
+
+    Выборка дневная, на полдень UTC, с запасом в сутки по обе стороны окна,
+    чтобы на крайних днях отличить настоящий проход от обрезанного краем.
+    Локация для аспектов планета–планета не важна."""
     natal = build_subject(b).model_dump()
     natal_points: dict[str, float] = {natal[k]["name"]: natal[k]["abs_pos"] for k in _KEY_NATAL_POINTS}
     if not b.time_unknown:
@@ -342,32 +407,37 @@ def key_dates(b: BirthData, start_utc: datetime, days: int = 90) -> dict[str, An
                 natal_points[natal[k]["name"]] = natal[k]["abs_pos"]
 
     start = start_utc.astimezone(timezone.utc) if start_utc.tzinfo else start_utc.replace(tzinfo=timezone.utc)
-    jd0 = swe.julday(start.year, start.month, start.day, 12.0)
-
-    best: dict[tuple[str, str, str], tuple[float, float]] = {}
-    for i in range(days):
-        jd = jd0 + i
-        for tp_name, pid in _KEY_TRANSIT_PLANETS.items():
-            lon = swe.calc_ut(jd, pid)[0][0] % 360.0
-            for np_name, nlon in natal_points.items():
-                sep = _ang_sep(lon, nlon)
-                for asp_name, angle in _KEY_ASPECTS.items():
-                    orb = abs(sep - angle)
-                    if orb <= 1.5:
-                        key = (tp_name, asp_name, np_name)
-                        if key not in best or orb < best[key][0]:
-                            best[key] = (orb, jd)
+    # Индекс 0 — день перед окном, 1..days — окно, days + 1 — день после него.
+    jd_first = swe.julday(start.year, start.month, start.day, 12.0) - 1.0
 
     events = []
-    for (tp_name, asp_name, np_name), (orb, jd) in best.items():
-        yy, mm, dd, _ = swe.revjul(jd)
-        events.append({
-            "date": f"{yy:04d}-{mm:02d}-{dd:02d}",
-            "transit": tp_name, "aspect": asp_name, "natal": np_name,
-            "orb": round(orb, 2),
-        })
+    for tp_name, pid in _KEY_TRANSIT_PLANETS.items():
+        lons = [swe.calc_ut(jd_first + i, pid)[0][0] % 360.0 for i in range(days + 2)]
+        for np_name, nlon in natal_points.items():
+            for asp_name, angle in _KEY_ASPECTS.items():
+                found: list[tuple[int, float, bool]] = []
+                for target in _aspect_targets(nlon, angle):
+                    devs = [_signed_dev(lon, target) for lon in lons]
+                    found.extend(
+                        (i, abs(devs[i]), exact)
+                        for i, exact in _scan_passes(devs, pid, jd_first, target)
+                        if 1 <= i <= days
+                    )
+                found.sort()
+                for n_pass, (i, orb, exact) in enumerate(found, start=1):
+                    events.append({
+                        "date": _jd_to_date(jd_first + i),
+                        "transit": tp_name, "aspect": asp_name, "natal": np_name,
+                        "orb": round(orb, 2),
+                        "exact": exact,
+                        "pass": n_pass,
+                    })
     events.sort(key=lambda e: e["date"])
     return {"start": start.strftime("%Y-%m-%d"), "days": days, "events": events}
+
+
+def _is_angle_or_cusp(name: str) -> bool:
+    return name in TIME_DEPENDENT_POINTS or name.endswith("_House")
 
 
 def transits(b: BirthData, at_utc: datetime) -> dict[str, Any]:
@@ -383,10 +453,15 @@ def transits(b: BirthData, at_utc: datetime) -> dict[str, Any]:
     _fix_nation(transit_subject, b.nation)
     chart_data = ChartDataFactory.create_transit_chart_data(natal_subject, transit_subject)
     drop = TIME_DEPENDENT_POINTS if b.time_unknown else None
+    # В аспекте p1 — натальная точка, p2 — транзитная (порядок аргументов
+    # create_transit_chart_data). Транзитные Asc/MC/Dsc/IC — углы карты момента:
+    # они обходят круг за сутки и транзитами не считаются, так что аспекты от
+    # них убираем. Натальные углы как цель аспекта остаются.
+    aspects = [a for a in _aspects(chart_data, drop) if not _is_angle_or_cusp(a["p2_name"])]
     return {
         "at_utc": at.isoformat(),
         "transit_positions": _chart_dict(transit_subject, time_unknown=False),
-        "aspects": _aspects(chart_data, drop),
+        "aspects": aspects,
     }
 
 
